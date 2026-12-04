@@ -9,6 +9,9 @@ import numpy as np
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
 from cflib.crazyflie.log import LogConfig
+from cflib.crazyflie.supervisor import (BIT_CAN_BE_ARMED, BIT_IS_ARMED,
+                                        BIT_IS_AUTO_ARMED, BIT_IS_CRASHED,
+                                        BIT_IS_LOCKED, BIT_IS_TUMBLED)
 
 # Imports for qualisys (the motion capture system)
 import asyncio
@@ -243,7 +246,7 @@ class CrazyflieClient:
         # built for. There is no need to tell this client which kind of drone
         # you have - it asks the drone.
         try:
-            idle_thrust = int(self.cf.param.get_value('powerDist.idleThrust', timeout=5))
+            idle_thrust = int(self.cf.param.get_value('powerDist.idleThrust'))
         except Exception as e:
             print(f'CrazyflieClient: WARNING -- Could not read powerDist.idleThrust ({e})')
             return
@@ -359,7 +362,43 @@ class CrazyflieClient:
     # NEW: arming, disarming, and recovery
     #
 
-    def arm(self, timeout=2.):
+    def _read_supervisor_state(self, timeout=2.):
+        """
+        Return the supervisor state bitfield, asking again until the drone answers.
+
+        Everything the supervisor knows arrives in one bitfield of length 16,
+        and this function reads that bitfield once so that every bit comes from
+        the same answer. Reading supervisor.is_armed and its siblings instead
+        looks like reading variables, but each one sends its own request and
+        waits for a reply, so the answers can disagree with each other.
+
+        Those replies can also fail silently. A reply that takes longer than
+        0.2 seconds is reported as a bitfield of zero, which decodes as a drone
+        that is not armed and cannot be armed - the same thing a drone that
+        really is in that state would report. Asking again until the bitfield
+        is nonzero is what tells the two apart.
+
+        A real bitfield is never zero. Bit 9 is set whenever no high level
+        trajectory is loaded, because a null trajectory counts as finished, and
+        bit 8 is set whenever one is loaded, because loading a trajectory also
+        puts the planner in its flying or landing state. Projects that use the
+        high level commander are covered by the second case and can use this
+        function as it stands.
+        """
+        start_time = time.time()
+        while True:
+            bitfield = self.cf.supervisor.read_bitfield()
+            if bitfield:
+                return bitfield
+            if time.time() - start_time > timeout:
+                raise Exception(
+                    'CrazyflieClient: The drone did not report its state within '
+                    f'{timeout:.1f} seconds, so there is no way to tell whether it '
+                    'is ready to arm. Check that it is powered on and in range.'
+                )
+            time.sleep(0.1)
+
+    def arm(self, timeout=5.):
         """
         Arm the drone. Brushless drones will not spin their motors until they
         are armed. Brushed drones do not require arming, but arming them anyway
@@ -370,7 +409,13 @@ class CrazyflieClient:
             print('CrazyflieClient: Skipping arming (firmware does not support it)')
             return
 
-        supervisor = self.cf.supervisor
+        # Read the whole state at once, then decode every bit from that one
+        # answer. See _read_supervisor_state for why reading the supervisor's
+        # properties one at a time does not work.
+        state = self._read_supervisor_state()
+
+        def is_in(bit):
+            return bool(state & (1 << bit))
 
         # Nothing to do if the drone is already armed. Brushed drones arm
         # themselves at startup - their firmware is built without
@@ -379,46 +424,51 @@ class CrazyflieClient:
         # This check has to come first. "Can be armed" means "can *become*
         # armed," so it is false for a drone that is armed already, and testing
         # it first would report a failure to arm a drone that is armed.
-        if supervisor.is_armed:
-            if supervisor.is_auto_armed:
+        if is_in(BIT_IS_ARMED):
+            if is_in(BIT_IS_AUTO_ARMED):
                 print('CrazyflieClient: Already armed (this drone arms itself)')
             else:
                 print('CrazyflieClient: Already armed')
             return
 
         # A drone that has crashed refuses to arm until it is told to recover.
-        if supervisor.is_crashed:
+        if is_in(BIT_IS_CRASHED):
             print('CrazyflieClient: The drone is in a crashed state - requesting recovery')
-            supervisor.send_crash_recovery_request()
+            self.cf.supervisor.send_crash_recovery_request()
             time.sleep(0.5)
+            state = self._read_supervisor_state()
 
-        if supervisor.is_tumbled:
+        if is_in(BIT_IS_TUMBLED):
             raise Exception(
                 'CrazyflieClient: The drone thinks it is upside down and will not arm. '
                 'Place it level, right side up, and try again.'
             )
 
-        if supervisor.is_locked:
+        if is_in(BIT_IS_LOCKED):
             raise Exception(
                 'CrazyflieClient: The drone is locked and will not arm. Power it off and on '
                 'again (or run "uv run ae483-reboot" with the uri of your drone).'
             )
 
-        if not supervisor.can_be_armed:
+        if not is_in(BIT_CAN_BE_ARMED):
             raise Exception(
                 'CrazyflieClient: The drone reports that it cannot be armed. Its state is: '
-                f'{supervisor.read_state_list()}'
+                f'{self.cf.supervisor.decode_bitfield(state)}'
             )
 
         print('CrazyflieClient: Arming')
-        supervisor.send_arming_request(True)
+        self.cf.supervisor.send_arming_request(True)
 
         start_time = time.time()
-        while not supervisor.is_armed:
+        while True:
+            state = self._read_supervisor_state()
+            if is_in(BIT_IS_ARMED):
+                break
             if time.time() - start_time > timeout:
                 raise Exception(
                     'CrazyflieClient: Failed to arm within '
-                    f'{timeout:.1f} seconds. Its state is: {supervisor.read_state_list()}'
+                    f'{timeout:.1f} seconds. Its state is: '
+                    f'{self.cf.supervisor.decode_bitfield(state)}'
                 )
             time.sleep(0.1)
         print('CrazyflieClient: Armed')
@@ -429,12 +479,23 @@ class CrazyflieClient:
         """
         if not self._has_supervisor:
             return
-        if self.cf.supervisor.is_auto_armed:
+
+        # This runs from close(), often when something has already gone wrong,
+        # so it must not raise. If the drone will not say whether it arms
+        # itself, send the request anyway - that is harmless to a drone that
+        # does, and it is what stops the motors on one that does not.
+        try:
+            is_auto_armed = bool(self._read_supervisor_state() & (1 << BIT_IS_AUTO_ARMED))
+        except Exception:
+            is_auto_armed = False
+
+        if is_auto_armed:
             # This drone arms itself, so a disarm request would be undone
             # immediately and saying "Disarming" would be misleading. What
             # actually stops the motors on such a drone is the stop setpoint,
             # which close() sends just before calling this.
             return
+
         print('CrazyflieClient: Disarming')
         self.cf.supervisor.send_arming_request(False)
 
