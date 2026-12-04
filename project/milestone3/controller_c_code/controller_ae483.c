@@ -150,6 +150,9 @@ static float tau_x_cmd = 0.0f;    // tau_x command
 static float tau_y_cmd = 0.0f;    // tau_y command
 static float w_x_old = 0.0f;      // value of w_x from previous time step
 static float w_y_old = 0.0f;      // value of w_y from previous time step
+// TODO at the next reflash: box v2 measured J_x = 1.603e-5, J_y = 1.724e-5
+// (project-MOI/runs/box_v2). Left at box v1 so this file matches the firmware
+// on the drone; the ~15% mismatch only affects the torque estimate tau_x/tau_y.
 static float J_x = 1.846e-05;     // principal moment of inertia about x_B axis (box v1, project-MOI)
 static float J_y = 1.899e-05;     // principal moment of inertia about y_B axis (box v1, project-MOI)
 static float dt = 0.002f;         // time step (corresponds to 500 Hz)

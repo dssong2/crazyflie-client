@@ -5,6 +5,15 @@ Same pendulum method as Lab 3. Each box/payload configuration gets its own folde
 | run | configuration | m (kg) | J_x (kg m²) | J_y (kg m²) | J_z (kg m²) |
 |---|---|---|---|---|---|
 | `runs/box_v1` | box v1, empty | 0.0390 ± 0.0010 | 1.85e-5 ± 0.45e-5 | 1.90e-5 ± 0.64e-5 | 3.14e-5 ± 0.63e-5 |
+| `runs/box_v2` | box v2 (2 g), empty, z-ranger removed | 0.0330 ± 0.0015 | 1.60e-5 ± 0.35e-5 | 1.72e-5 ± 0.26e-5 | 2.65e-5 ± 0.85e-5 |
+
+box v2 notes: the drone alone is 31 g with the z-ranger removed. The box's CG was not measured: it is v1's (19 mm below
+the drone's CG) with a ±4 mm uncertainty, which barely affects J at 2 g. Trims (x 6.8 s, y 9.8 s, z 5.0 s) cut the push
+and the first irregular swings. J_z has the largest uncertainty; re-record z with a gentler twist and `--duration 30` to
+tighten it.
+
+Each recording must swing about its own gyro axis (`x_data.json` mostly `gyro.x`, and so on). If the notebook shows a
+negative J or a huge off-axis ratio, check that the files were not swapped.
 
 ## Measure a new configuration
 
@@ -23,7 +32,7 @@ Same pendulum method as Lab 3. Each box/payload configuration gets its own folde
 3. **Check the plots**: every peak should have a dot and nothing else should. If a peak or spike
    from your push at the start gets counted, set that axis's `t_min_offset` in `config.json` to
    just after it.
-4. Paste the printed `m` and `J_*` into `project/controller_design.ipynb`.
+4. Paste the printed `m` and `J_*` into `project/milestone3/controller_design.ipynb`.
 
 `moi.py` also works without the notebook: `uv run python project-MOI/moi.py project-MOI/runs/<name>`.
 Each run folder gets `results.json` and `x/y/z_check.png`.

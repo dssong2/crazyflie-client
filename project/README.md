@@ -1,23 +1,33 @@
-# Multi-objetive Drone Delivery Workspace
+# Multi-objective Drone Delivery Workspace
 
-Contents:
-- milestone1/ - Milestone 1 flight script, path_optimization.ipynb, and flight data
-- flight_milestone2.py - Milestone 2 flight script
-- milestone2_analysis.ipynb - Milestone 2 analysis of the loaded flight (10 s / 5 cm check, path tracking, saturation,
-  battery), plus a Task 5 results table with one flight per box configuration (`TASK5_FLIGHTS`)
-- controller_design.ipynb - LQR controller design. Set `configuration` ('empty', 'partial', 'full') and Run All to
+| folder / file | contents |
+|---|---|
+| `milestone1/` | Milestone 1 flight script, path optimization, flight data |
+| `milestone2/` | Milestone 2 scripts, controller design and flight data (box v1, 39 g). Details below. |
+| `milestone3/` | **Current work.** Payload box v2 (33 g), release/tilt maneuver, safety-checked flight scripts. See `milestone3/README.md`. |
+| `milestone2_analysis.ipynb` | Milestone 2 analysis (10 s / 5 cm check, path tracking, saturation, battery) and the Task 5 results table (`TASK5_FLIGHTS`) |
+| `observer_design.ipynb`, `observer_gains.json` | Mocap observer design |
+| `results_analysis.py`, `results_tables.py`, `results_figures/` | Every number and figure for the Results and Discussion section (run from the repo root) |
+| `../project-MOI/` | Mass and moment of inertia measurements (one folder per box version) |
+
+# Milestone 2 (box v1)
+
+Everything below describes Milestone 2 and the files in `milestone2/`. Milestone 3 changed the box, gains and firmware:
+see `milestone3/README.md`.
+
+- `milestone2/flight_milestone2.py` - Milestone 2 flight script
+- `milestone2/controller_design.ipynb` - LQR controller design. Set `configuration` ('empty', 'partial', 'full') and Run All to
   write gains_box_<configuration>.json
-- flight_task5_hover.py - Task 5 hover with the box (custom controller + mocap observer), with a soft landing
-- flight_task5_path.py - Task 5 flight: takeoff, 15 s hold (the 10 s / 5 cm check), then the delivery path (optimal or
-  naive order)
-- task5_empty_review.ipynb - review of every empty-box flight and open questions, for the TA
-- ../project-MOI/ - mass and moment of inertia measurements (Task 3)
+- `milestone2/flight_task5_hover.py` - Task 5 hover with the box (custom controller + mocap observer), with a soft landing
+- `milestone2/flight_task5_path.py` - Task 5 flight: takeoff, 15 s hold (the 10 s / 5 cm check), then the delivery path
+  (optimal or naive order)
+- `milestone2/task5_empty_review.ipynb` - review of every empty-box flight and open questions, for the TA
 
 ## Flying Task 5
 
 1. Check the battery: `uv run ae483-battery`. Flights that started at 4.05 V or more went well, and below about
    3.95 V the box flights ran out of motor headroom.
-2. In the flight script, set `configuration`, then run it from this folder: `uv run python flight_task5_hover.py`.
+2. In the flight script, set `configuration`, then run it from `milestone2/`: `uv run python flight_task5_hover.py`.
    `run = None` picks one past the highest existing run for that configuration, so recorded flights are never overwritten.
    Keep failed flights: Task 5 asks for all flight data to be logged.
 3. Set `filename` in milestone2_analysis.ipynb and Run All. Put the flight that counts in `TASK5_FLIGHTS`.

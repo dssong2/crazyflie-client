@@ -16,6 +16,7 @@ import re
 import time
 from ae483.clients import QualisysClient
 from ae483.myclients import MyCrazyflieClient
+from preflight import check_start
 
 
 ###################################
@@ -77,8 +78,8 @@ release = {
     'p_err_max': 0.1,   # position error the LQR sees while recovering (m)
     'fz_min_frac': 0.7, # thrust never below this fraction of hover (run 2 dropped to 50% and crashed)
     'kill_angle': 75.0, # motors off past this tilt during a release (deg)
-    'k_ang': 0.00415,   # attitude PD gains (wn = 15 rad/s, zeta = 1)
-    'k_w': 0.000554,
+    'k_ang': 0.00361,   # attitude PD gains (wn = 15 rad/s, zeta = 1) for box v2 J_x = 1.603e-5:
+    'k_w': 0.000481,    #   k_ang = J * 15^2, k_w = 2 * 1 * 15 * J (box v1 values were 0.00415, 0.000554)
     'max_angle': 50.0,  # abort to levelling beyond this (deg)
 }
 
@@ -95,6 +96,8 @@ if run is None:
 data_filename = f'release_test_{configuration}_run{run}.json'
 gains_filename = gains_files[configuration]
 
+# Trimmed to what check_flight.py and results_analysis.py read: logging
+# all 36 at 100 Hz stalled the radio log mid-flight (task2 hover run 7).
 variables = [
     # State estimates (custom observer)
     'ae483log.p_x',
@@ -103,24 +106,13 @@ variables = [
     'ae483log.psi',
     'ae483log.theta',
     'ae483log.phi',
-    'ae483log.v_x',
-    'ae483log.v_y',
-    'ae483log.v_z',
-    'ae483log.w_x',
-    'ae483log.w_y',
-    'ae483log.w_z',
     # Desired position
     'ae483log.p_x_des',
     'ae483log.p_y_des',
     'ae483log.p_z_des',
     # Thrust, torque commands, and integral states
     'ae483log.f_z',
-    'ae483log.tau_x_cmd',
-    'ae483log.tau_y_cmd',
-    'ae483log.e_x',
-    'ae483log.e_y',
     'ae483log.e_z',
-    'ae483log.a_z',
     # Battery voltage
     'pm.vbat',
     # Motor power commands (saturate at 65535)
@@ -129,7 +121,6 @@ variables = [
     'ae483log.m_3',
     'ae483log.m_4',
     # Mocap as received by the drone
-    'ae483log.num_mocap',
     'ae483log.mocap_age',
     'ae483log.p_x_mocap',
     'ae483log.p_y_mocap',
@@ -231,6 +222,10 @@ try:
     }])
 
     drone_client.stop(1.0)
+
+    # Refuse to take off if mocap is jumping or the start frame is wrong (preflight.py)
+
+    check_start(drone_client, mocap_client.data[marker_deck_name])
 
     # Take off and settle
     drone_client.move_smooth([0., 0., 0.], [0., 0., z_release], 0., v_z)

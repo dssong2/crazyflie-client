@@ -1,4 +1,5 @@
-"""Quick check of a Milestone 3 Task 2 (hover) or Task 3 (path) flight, right after landing.
+"""Quick check of a Milestone 3 flight right after landing: Task 2 hover, Task 3 path,
+safe test, or a tilt / release test (one report per maneuver).
 
 Usage (from project/milestone3):
     uv run python check_flight.py task2_hover_full_run1.json      # one flight
@@ -11,7 +12,6 @@ as milestone3_analysis.ipynb).
 """
 import argparse
 import json
-import re
 from pathlib import Path
 
 import numpy as np
@@ -59,15 +59,50 @@ def load(fn):
     F['on'] = np.zeros(len(t), bool)
     if on.size:
         F['on'][on[0]:on[-1] + 1] = True
+    check_sync(F)
     return F
 
 
+def check_sync(F):
+    """Cross-check the laptop mocap (synced by fitting z) against the mocap the
+    drone itself received (ae483log.p_*_mocap, already in the drone frame, no
+    sync needed). The z fit can lock onto the wrong stretch of a short, low
+    flight (safe_test_run1: 23 cm off). If they disagree, use the drone's copy."""
+    F['sync_warning'] = None
+    if F['truth'] != 'mocap':
+        return
+    d = F['d']
+    cols = [f'ae483log.p_{c}_mocap' for c in 'xyz']
+    have = [c in d for c in cols]
+    w = F['on'] & (np.asarray(d.get(cols[2], np.zeros(len(F['t']))), float) != 0)
+    if not w.any():
+        return
+    k = [i for i in range(3) if have[i]]
+    onboard = np.column_stack([np.asarray(d[cols[i]], float) for i in k])
+    off = np.nanmedian(np.linalg.norm(F['p'][w][:, k] - onboard[w], axis=1))
+    if off <= 0.05:
+        return
+    if all(have):
+        F['p'] = np.column_stack([np.asarray(d[c], float) for c in cols])
+        F['truth'] = 'mocap as received by the drone'
+        F['sync_warning'] = f'laptop mocap sync was {100 * off:.0f} cm off - using the mocap the drone received'
+    else:
+        F['sync_warning'] = f'laptop mocap sync looks {100 * off:.0f} cm off - treat the errors below with care'
+
+
+def task_meta(meta):
+    """Flight settings, whichever script wrote the file (safe_test_run1 used 'safe_test')."""
+    return meta.get('task') or meta.get('task5') or meta.get('safe_test') or {}
+
+
 def hold_mask(F):
-    task = F['meta'].get('task') or F['meta'].get('task5') or {}
+    task = task_meta(F['meta'])
     if 'hold_point' in task:
         h = np.all(np.abs(F['p_des'] - np.array(task['hold_point'])) < 1e-3, axis=1)
-    else:
+    elif 'z_hover' in task:
         h = np.abs(F['p_des'][:, 2] - task['z_hover']) < 1e-3
+    else:
+        h = np.zeros(len(F['t']), bool)
     h &= F['on']
     out = np.zeros_like(h)
     if h.any():
@@ -105,11 +140,73 @@ def target_errors(F):
     return rows
 
 
+def mocap_only_hover(meta, task, t_hold):
+    """Score a hover from the mocap recording alone, for when the drone log
+    stopped early. The setpoint is z_hover straight above the takeoff spot, so
+    the error is the distance from that point (rotation of the frame does not
+    matter). The hold starts when mocap first sees 85% of z_hover."""
+    m = meta.get('mocap') or {}
+    if not m.get('time'):
+        print('  mocap-only check: no mocap recorded')
+        return
+    t = np.asarray(m['time'], float)
+    P = np.column_stack([np.asarray(m[k], float) for k in 'xyz'])
+    R = P - np.nanmedian(P[:100], axis=0)
+    z_hover = task['z_hover']
+    up = np.flatnonzero(R[:, 2] > 0.85 * z_hover)
+    if up.size == 0:
+        print('  mocap-only check: never reached the hover height')
+        return
+    ta = t[up[0]]
+    err = np.linalg.norm(R - [0., 0., z_hover], axis=1)
+    h = (t >= ta) & (t <= ta + t_hold)
+    starts = t[h & (t <= ta + t_hold - WINDOW)]
+    if starts.size == 0:
+        print('  mocap-only check: hold shorter than the window')
+        return
+    best_e, best_s = min((np.nanmax(err[(t >= s) & (t < s + WINDOW)]), s) for s in starts)
+    verdict = 'PASS' if best_e < TOL else 'FAIL'
+    print(f'  mocap-only, full {t_hold:.0f} s hold: RMS {100 * np.sqrt(np.nanmean(err[h] ** 2)):.1f} cm, '
+          f'max {100 * np.nanmax(err[h]):.1f} cm')
+    print(f'  mocap-only best {WINDOW:.0f} s window (from {best_s - ta:.1f} s into hold): '
+          f'max error {100 * best_e:.1f} cm -> {verdict} (need < {100 * TOL:.0f} cm)')
+
+
+def maneuver_report(F):
+    """One line per tilt / release (firmware rel_phase > 0): peak angle about the
+    maneuver axis, horizontal drift and height dip (mocap), and how long until
+    the drone was back within 5 cm of the setpoint horizontally."""
+    d, t = F['d'], F['t']
+    ph = np.asarray(d.get('ae483log.rel_phase', np.zeros(len(t))), float)
+    rel = F['meta'].get('release') or {}
+    axis = int(rel.get('axis', 0))
+    ang = np.degrees(np.asarray(d['ae483log.phi' if axis == 0 else 'ae483log.theta'], float))
+    target = float(rel.get('angle', np.nan))
+    edges = np.flatnonzero(np.diff(np.r_[0, (ph > 0).astype(int), 0]))
+    killed = np.asarray(d.get('ae483log.rel_killed', np.zeros(len(t))), float)
+    if edges.size == 0:
+        print('  no maneuver ran (rel_phase never left 0)')
+        return
+    print(f'  maneuver  peak {"roll" if axis == 0 else "pitch"} (target {target:+.0f})  drift  z dip  back <5 cm')
+    for k, (a, b) in enumerate(zip(edges[::2], edges[1::2])):
+        w = (t >= t[a]) & (t <= t[b - 1] + 3.0)
+        sgn = np.sign(target) if np.isfinite(target) and target != 0 else 1.
+        peak = ang[w][np.argmax(sgn * ang[w])]
+        e_xy = np.linalg.norm(F['p'][:, :2] - F['p_des'][:, :2], axis=1)
+        dz = F['p'][w, 2] - F['p_des'][w, 2]
+        after = np.flatnonzero(w & (t > t[np.nanargmax(np.where(w, e_xy, -1))]) & (e_xy < 0.05))
+        back = f'{t[after[0]] - t[a]:.1f} s' if after.size else 'never'
+        kill = '  KILLED' if np.nanmax(killed[w]) > 0 else ''
+        print(f'  {k + 1:>8}  {peak:+18.1f} deg  {100 * np.nanmax(e_xy[w]):4.0f} cm  '
+              f'{100 * np.nanmin(dz):+4.0f} cm  {back:>9}{kill}')
+
+
 def check(fn):
     F = load(fn)
     meta, t = F['meta'], F['t']
-    task = meta.get('task') or meta.get('task5') or {}
+    task = task_meta(meta)
     is_path = 'path' in meta
+    is_maneuver = bool(meta.get('releases'))
     err = np.linalg.norm(F['p'] - F['p_des'], axis=1)
     h = hold_mask(F)
     best_e, best_t = best_window(F, h, err)
@@ -120,20 +217,34 @@ def check(fn):
     flight_s = t[F['on']][-1] - t[F['on']][0] if F['on'].any() else 0.
 
     name = Path(fn).name
-    print(f'\n=== {name}  ({task.get("configuration", "?")} box, {"path" if is_path else "hover"}) ===')
+    kind = 'path' if is_path else task.get('flight', 'hover').replace('_', ' ') if is_maneuver else 'hover'
+    print(f'\n=== {name}  ({task.get("configuration", "?")} box, {kind}) ===')
     print(f'  truth: {F["truth"]}' + (f', mocap missing {100 * F["mocap_nan"]:.1f}% of frames' if F['truth'] == 'mocap' else ''))
     print(f'  battery: {vb:.2f} V before, {ve:.2f} V after' if vb and ve else '  battery: not logged')
     print(f'  motors on {flight_s:.1f} s, any motor at 65535 {100 * sat:.0f}% of the time')
-    warn = []
+    warn = [F['sync_warning']] if F['sync_warning'] else []
     if h.any():
         e = err[h]
         rms = np.sqrt(np.nanmean((F['p'][h] - F['p_des'][h]) ** 2, axis=0))
         print(f'  hold {h.sum() * 0.01:.1f} s: RMS 3D {100 * np.sqrt(np.nanmean(e ** 2)):.1f} cm '
               f'(x {100 * rms[0]:.1f}, y {100 * rms[1]:.1f}, z {100 * rms[2]:.1f}), max {100 * np.nanmax(e):.1f} cm')
-        verdict = 'PASS' if best_e < TOL else 'FAIL'
-        print(f'  best {WINDOW:.0f} s window: max error {100 * best_e:.1f} cm -> {verdict} (need < {100 * TOL:.0f} cm)')
+        if is_maneuver:
+            print(f'  (maneuver flight: the {WINDOW:.0f} s hover check does not apply)')
+        elif np.isnan(best_e):
+            print(f'  best {WINDOW:.0f} s window: hold shorter than {WINDOW:.0f} s -> no verdict')
+        else:
+            verdict = 'PASS' if best_e < TOL else 'FAIL'
+            print(f'  best {WINDOW:.0f} s window: max error {100 * best_e:.1f} cm -> {verdict} (need < {100 * TOL:.0f} cm)')
+        t_hold = task.get('t_hold')
+        if not is_path and t_hold and h.sum() * 0.01 < t_hold - 0.5:
+            warn.append(f'drone log stopped {h.sum() * 0.01:.1f} s into the {t_hold:.0f} s hold (radio log stalled)')
+            mocap_only_hover(meta, task, t_hold)
     else:
         warn.append('no hold found in the setpoint - did the flight end early?')
+    if is_maneuver:
+        maneuver_report(F)
+    if task.get('abort_reason'):
+        warn.append(f'script aborted: {task["abort_reason"]}')
     tg = None
     if is_path:
         tg = target_errors(F)
@@ -147,7 +258,7 @@ def check(fn):
                   f'within 20 cm {np.mean(e3 <= TOL_T3):.0%}, within 5 cm {np.mean(e3 <= 0.05):.0%}')
         if len(hit) < len(tg):
             warn.append('not every target was reached')
-    if F['truth'] != 'mocap':
+    if not F['truth'].startswith('mocap'):
         warn.append('no mocap logged - this flight cannot count')
     elif F['mocap_nan'] > 0.05:
         warn.append(f'mocap missing {100 * F["mocap_nan"]:.0f}% of frames')

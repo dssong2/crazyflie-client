@@ -9,6 +9,7 @@ import os
 import re
 from ae483.clients import QualisysClient
 from ae483.myclients import MyCrazyflieClient
+from preflight import check_start
 
 # -- COMMAND LINE --
 # uv run python flight_task2_hover.py <empty|partial|full> [--force]
@@ -53,11 +54,10 @@ use_observer = True
 configuration = _args.configuration   # from the command line
 
 # Gains file for each configuration, written by controller_design.ipynb.
-# 'empty': m = 39 g and J measured with box v1 (project-MOI/runs/box_v1), with
-# k_F corrected. These gains need the reflashed firmware (corrected k_F and
-# velocity feed-forward) - the script checks for it before flying.
-# 'partial' and 'full': written by controller_design.ipynb with that
-# configuration's mass (see CONFIGURATIONS there).
+# All three use box v2 (33 g with the z-ranger removed) and J from
+# project-MOI/runs/box_v2; partial and full add the cube mass (about 0.1 g each).
+# These gains need the reflashed firmware (corrected k_F and velocity
+# feed-forward) - the script checks for it before flying. See README.md.
 gains_files = {     
     'empty': 'gains_box_empty.json',
     'partial': 'gains_box_partial.json',
@@ -94,6 +94,8 @@ gains_filename = gains_files[configuration]
 # Specify the variables you want to log at 100 Hz from the drone. Only custom
 # controller and observer variables: the default observer and ctrltarget values
 # are not used here, and leaving them out saves radio bandwidth for mocap.
+# Trimmed to what check_flight.py and results_analysis.py read: logging
+# all 36 at 100 Hz stalled the radio log mid-flight (task2 hover run 7).
 variables = [
     # State estimates (custom observer)
     'ae483log.p_x',
@@ -102,24 +104,13 @@ variables = [
     'ae483log.psi',
     'ae483log.theta',
     'ae483log.phi',
-    'ae483log.v_x',
-    'ae483log.v_y',
-    'ae483log.v_z',
-    'ae483log.w_x',
-    'ae483log.w_y',
-    'ae483log.w_z',
     # Desired position
     'ae483log.p_x_des',
     'ae483log.p_y_des',
     'ae483log.p_z_des',
     # Thrust, torque commands, and integral states (headroom and windup)
     'ae483log.f_z',
-    'ae483log.tau_x_cmd',
-    'ae483log.tau_y_cmd',
-    'ae483log.e_x',
-    'ae483log.e_y',
     'ae483log.e_z',
-    'ae483log.a_z',
     # Battery voltage (thrust per motor command drops as the battery sags)
     'pm.vbat',
     # Motor power commands (saturate at 65535)
@@ -128,7 +119,6 @@ variables = [
     'ae483log.m_3',
     'ae483log.m_4',
     # Mocap as received by the drone
-    'ae483log.num_mocap',
     'ae483log.mocap_age',
     'ae483log.p_x_mocap',
     'ae483log.p_y_mocap',
@@ -222,6 +212,8 @@ try:
     # Pause before takeoff (also lets mocap reach the drone; the firmware will
     # not start the motors until it has a mocap start frame)
     drone_client.stop(2.0)
+    # Refuse to take off if mocap is jumping or the start frame is wrong (preflight.py)
+    check_start(drone_client, mocap_client.data[marker_deck_name])
 
     # Take off
     drone_client.move_smooth([0., 0., 0.], [0., 0., z_hover], 0., v_z)

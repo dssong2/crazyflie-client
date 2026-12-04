@@ -285,3 +285,6 @@ do_not_commit
 
 # Directory for the Crazyflie rw_cache
 __cfcache__
+# Windows download tags and half-written flight logs
+*:Zone.Identifier
+*.json.partial
