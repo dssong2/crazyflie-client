@@ -1,10 +1,16 @@
-"""Milestone 3: forward tilt test (15 deg pitch, nose toward +x).
+"""Milestone 3: forward tilt test (pitch, nose toward +x, default 20 deg).
 
-    uv run python flight_tilt_test.py [empty|partial|full] [--tilts 1] [--force]
+Dispensing: in powered flight the tilt ANGLE does not push the cubes along the
+box floor (thrust tilts with the box). Only the angular acceleration at the
+start of the tilt does: about 0.10 g at 15 deg, 0.15 g at 20, 0.19 g at 25,
+0.23 g at 30 (box floor ~19 mm below the CG). A bigger --angle gives a harder
+push. See README.md, "Dispensing".
+
+    uv run python flight_tilt_test.py [empty|partial|full] [--tilts 1] [--angle 20] [--force]
 
 Uses the firmware release maneuver (ae483rel group, see
 controller_c_code/controller_ae483.c) with no thrust cut: tilt forward to
-15 deg, brake, level, and hand back to the LQR. Same checks as
+--angle, brake, level, and hand back to the LQR. Settings: tilt_settings.py. Same checks as
 flight_safe_test.py (run find_my_deck.py separately to confirm the QTM body):
   - before takeoff: mocap must be steady and the drone's estimate at the origin
   - in flight, 10x a second: motors cut if mocap stops/freezes, the drone is
@@ -23,10 +29,12 @@ import numpy as np
 from ae483.clients import QualisysClient
 from ae483.myclients import MyCrazyflieClient
 from preflight import check_start
+from tilt_settings import fire, tilt_settings, upload
 
 ap = argparse.ArgumentParser()
 ap.add_argument('configuration', nargs='?', default='empty', choices=['empty', 'partial', 'full'])
 ap.add_argument('--tilts', type=int, default=1, help='number of tilts in this flight')
+ap.add_argument('--angle', type=float, default=20.0, help='tilt target in deg (5-30)')
 ap.add_argument('--deck', type=int, default=10)
 ap.add_argument('--force', action='store_true', help='fly even with a low battery')
 args = ap.parse_args()
@@ -34,7 +42,7 @@ args = ap.parse_args()
 uri = 'radio://0/15/2M/E7E7E7E7E7'
 marker_deck_name = f'marker_deck_{args.deck}'
 marker_deck_ids = [args.deck + k for k in range(1, 5)]
-gains_filename = f'gains_box_{args.configuration}.json'
+gains_filename = f'gains_box_{args.configuration}_gus.json'
 MIN_VBAT = 4.0
 
 z_tilt = 0.5        # m, tilt height (room to sag)
@@ -43,35 +51,21 @@ t_settle = 4.0      # s hold before the first tilt
 t_between = 5.0     # s hold after each tilt
 z_land_slow, z_land_end, v_land = 0.10, 0.03, 0.05
 
-# Pitch PD gains for wn = 15 rad/s, zeta = 1 about the tilt axis, J_y = 1.724e-5
-# (box v2): k_ang = J * 15^2, k_w = 2 * 15 * J
-J_y = 1.724e-5
-tilt = {
-    'axis': 1,            # 1 = pitch; positive theta tips the nose toward +x (forward)
-    'angle': 15.0,        # deg
-    't_cut': 0.075,
-    'cut_frac': 1.0,      # no thrust cut: this is a tilt test
-    'ang_tol': 2.0,       # deg
-    't_tilt': 0.3,        # s, longest time tilting
-    'k_brake': 0.34,
-    'brake_max': 10.0,    # deg
-    'v_done': 0.15,
-    't_level': 0.1,
-    't_level_max': 2.0,
-    't_recover': 1.0,
-    'p_err_max': 0.1,
-    'fz_min_frac': 0.8,   # thrust floor (no cut, so keep it high)
-    'kill_angle': 60.0,   # deg, motors off past this
-    'k_ang': J_y * 15.0 ** 2,
-    'k_w': 2 * 1.0 * 15.0 * J_y,
-    'max_angle': 30.0,    # deg, abort to levelling past this (2x the target)
-}
+tilt = tilt_settings(args.angle)   # tilt_settings.py, shared with flight_path_tilt.py
 
 # Abort limits (checked by this script)
 Z_CEILING = 1.0       # m above start
 MAX_POS_ERR = 0.5     # m from the setpoint (a tilt drifts ~10-30 cm)
 MOCAP_STALE = 0.3     # s with no tracked (non-NaN) frame
 MOCAP_FROZEN = 1.0    # s with mocap z changing < 0.3 mm while flying
+
+# Headroom needed before each tilt (last 0.5 s of hover). Run 3: after tilt 1
+# the payload shifted, motor 1 sat at 65535 78% of the time, and tilt 2 failed.
+# Uses the most loaded motor's MEAN: hover jitter crosses 63000 often even with
+# headroom (runs 4 and 6 were skipped by a time-above-63000 rule). Replayed:
+# run 3 tilt 1 57.3k go, tilt 2 65.1k skip; runs 4/6 57.2k/53.0k go.
+MOTOR_MEAN_MAX = 60000
+MIN_VBAT_HOVER = 3.40     # V under load
 
 existing = [int(m.group(1)) for f in os.listdir('.') if (m := re.fullmatch(r'tilt_test_run(\d+)\.json', f))]
 run = max(existing, default=0) + 1
@@ -85,6 +79,7 @@ variables = [
     'ae483log.m_1', 'ae483log.m_2', 'ae483log.m_3', 'ae483log.m_4',
     'ae483log.mocap_age', 'ae483log.p_x_mocap', 'ae483log.p_y_mocap', 'ae483log.p_z_mocap',
     'ae483log.rel_phase', 'ae483log.rel_count', 'ae483log.rel_target', 'ae483log.rel_killed',
+    'ae483log.rel_trim_x', 'ae483log.rel_trim_y', 'ae483log.v_x', 'ae483log.v_y',
 ]
 
 
@@ -111,6 +106,20 @@ def fly_to(p_from, p_to, v, hold=0.0):
         if reason:
             return reason
         time.sleep(0.1)
+
+
+def headroom_problem():
+    """Reason not to start a tilt now, or None: a motor near max or the battery
+    sagging over the last 0.5 s of hover."""
+    M = np.array([drone_client.data[f'ae483log.m_{i}']['data'][-50:] for i in range(1, 5)], float)
+    means = M.mean(axis=1)
+    if means.max() > MOTOR_MEAN_MAX:
+        return (f'motor {int(np.argmax(means)) + 1} averaging {means.max():.0f} of 65535 over the last 0.5 s '
+                '(payload shifted or battery low)')
+    vb = drone_client.battery_voltage()
+    if vb is not None and vb < MIN_VBAT_HOVER:
+        return f'battery {vb:.2f} V under load (< {MIN_VBAT_HOVER} V)'
+    return None
 
 
 def check(z_des):
@@ -158,23 +167,10 @@ try:
     print(f'Battery {vbat:.2f} V')
     if vbat is not None and vbat < MIN_VBAT and not args.force:
         raise SystemExit(f'Battery below {MIN_VBAT} V - charge it (or --force)')
-    if drone_client.cf.log.toc.get_element_by_complete_name('ae483log.rel_phase') is None \
-            or 'ae483rel' not in drone_client.cf.param.toc.toc:
-        raise SystemExit('The drone does not have the milestone3 release firmware')
     drone_client.velocity_feedforward = True
     drone_client.set_gains(gains_file['gains'])
 
-    for name, value in tilt.items():
-        drone_client.cf.param.set_value(f'ae483rel.{name}', value)
-    for name, value in tilt.items():
-        t_end = time.time() + 5.0
-        while abs(float(drone_client.cf.param.get_value(f'ae483rel.{name}')) - value) > 1e-4 * max(1.0, abs(value)):
-            if time.time() > t_end:
-                raise SystemExit(f'ae483rel.{name} did not take the value {value}')
-            time.sleep(0.05)
-    print(f'Tilt settings confirmed: axis {tilt["axis"]} (pitch), {tilt["angle"]:+.0f} deg, '
-          f'k_ang {tilt["k_ang"]:.5f}, k_w {tilt["k_w"]:.6f}')
-    trigger = int(drone_client.cf.param.get_value('ae483rel.trigger'))
+    trigger = upload(drone_client, tilt)
 
     mocap_client = QualisysClient([{'name': marker_deck_name, 'callback': drone_client.send_pose}])
     md = mocap_client.data[marker_deck_name]
@@ -190,8 +186,12 @@ try:
     for k in range(args.tilts):
         if abort_reason:
             break
-        trigger = (trigger + 1) % 65536
-        drone_client.cf.param.set_value('ae483rel.trigger', trigger)
+        skip = headroom_problem()
+        if skip:
+            print(f'Skipping tilt {k + 1} and the rest: {skip}. Landing.')
+            tilts.append({'time': time.time(), 'skipped': skip})
+            break
+        trigger = fire(drone_client, trigger)
         tilts.append({'time': time.time(), 'trigger': trigger})
         print(f'Tilt {k + 1} triggered')
         abort_reason = fly_to(top, top, 0., hold=t_between)

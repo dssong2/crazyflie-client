@@ -395,7 +395,8 @@ def plot_path(locations: np.ndarray, start_location: np.ndarray, path: np.ndarra
     plt.grid()
     plt.show()
     
-def fly_path_milestone1(drone_client: MyCrazyflieClient, path: np.ndarray, t_hover: float, t_dropoff: float, t_hold_start: float = 0.):
+def fly_path_milestone1(drone_client: MyCrazyflieClient, path: np.ndarray, t_hover: float, t_dropoff: float, t_hold_start: float = 0.,
+                        v_lateral: float = 0.3, v_vertical: float = 0.1):
     """Fly the drone through the given path by calling drone_client.move(). Called in flight.py.
 
     Args:
@@ -405,6 +406,9 @@ def fly_path_milestone1(drone_client: MyCrazyflieClient, path: np.ndarray, t_hov
         t_dropoff (float): The time to hover at delivery height at each location (in seconds).
         t_hold_start (float): Time to hold at safe height above the start after takeoff, before
             the path (in seconds). 0 (the default) flies exactly as in Milestone 1.
+        v_lateral (float): Speed of the moves between locations at safe height (in meters / second).
+        v_vertical (float): Speed of takeoff, landing, and the descents and climbs at each location
+            (in meters / second). The defaults (0.3, 0.1) fly exactly as in Milestones 1 and 2.
     """
                     # TODO: implement this function as required by Task 3 of Milestone #1
                     # Drone sequence:
@@ -420,8 +424,6 @@ def fly_path_milestone1(drone_client: MyCrazyflieClient, path: np.ndarray, t_hov
 
     z_safe = 0.5  # Safe height for flying between locations
     z_dropoff = 0.2  # Delivery height for dropping off packages
-    v_vertical = 0.1 # Speed of the drone in m/s
-    v_lateral = 0.3
 
     start_location = path[0]  # Starting location
     x0 = start_location[0]

@@ -64,9 +64,9 @@ configuration = _args.configuration   # from the command line
 # These gains need the reflashed firmware (corrected k_F and velocity
 # feed-forward) - the script checks for it before flying. See README.md.
 gains_files = {
-    'empty': 'gains_box_empty.json',
-    'partial': 'gains_box_partial.json',
-    'full': 'gains_box_full.json',
+    'empty': 'gains_box_empty_gus.json',
+    'partial': 'gains_box_partial_gus.json',
+    'full': 'gains_box_full_gus.json',
 }
 
 # Run number for this configuration, or None for the next unused one. The

@@ -221,14 +221,15 @@ def check(fn):
     print(f'\n=== {name}  ({task.get("configuration", "?")} box, {kind}) ===')
     print(f'  truth: {F["truth"]}' + (f', mocap missing {100 * F["mocap_nan"]:.1f}% of frames' if F['truth'] == 'mocap' else ''))
     print(f'  battery: {vb:.2f} V before, {ve:.2f} V after' if vb and ve else '  battery: not logged')
-    print(f'  motors on {flight_s:.1f} s, any motor at 65535 {100 * sat:.0f}% of the time')
+    print(f'  motors on {flight_s:.1f} s, any motor at 65535 {100 * sat:.0f}% of the time' if F['on'].any()
+          else '  motors never started')
     warn = [F['sync_warning']] if F['sync_warning'] else []
     if h.any():
         e = err[h]
         rms = np.sqrt(np.nanmean((F['p'][h] - F['p_des'][h]) ** 2, axis=0))
         print(f'  hold {h.sum() * 0.01:.1f} s: RMS 3D {100 * np.sqrt(np.nanmean(e ** 2)):.1f} cm '
               f'(x {100 * rms[0]:.1f}, y {100 * rms[1]:.1f}, z {100 * rms[2]:.1f}), max {100 * np.nanmax(e):.1f} cm')
-        if is_maneuver:
+        if is_maneuver and not is_path:   # path + tilts: the tilts happen at the targets, not in the hold
             print(f'  (maneuver flight: the {WINDOW:.0f} s hover check does not apply)')
         elif np.isnan(best_e):
             print(f'  best {WINDOW:.0f} s window: hold shorter than {WINDOW:.0f} s -> no verdict')
@@ -266,12 +267,14 @@ def check(fn):
         warn.append(f'started at {vb:.2f} V (below 4.0 V)')
     if sat > 0.3:
         warn.append('motors saturated a lot - check battery, props, and how the box sits')
-    low = F['on'] & (F['p_des'][:, 2] > 0.15) & (F['p'][:, 2] < 0.08) & (t > t[F['on']][0] + 3.)
+    t_on = t[F['on']][0] if F['on'].any() else np.inf
+    low = F['on'] & (F['p_des'][:, 2] > 0.15) & (F['p'][:, 2] < 0.08) & (t > t_on + 3.)
     if low.sum() > 30:
         warn.append(f'dropped below 8 cm for {low.sum() * 0.01:.1f} s while it should have been flying')
     for w in warn:
         print(f'  ! {w}')
-    plot(F, name, h, best_t, err, tg)
+    if F['on'].any():
+        plot(F, name, h, best_t, err, tg)
     return dict(name=name, ok=(not warn or all('battery' in w or 'V' in w for w in warn)), best=best_e)
 
 

@@ -8,9 +8,12 @@ descend to 0.2 m, drop off, climb) -> return to start -> land."""
 ###################################
 # IMPORTS
 
+import argparse
 import json
 import os
 import re
+
+import numpy as np
 from ae483.clients import QualisysClient
 from ae483.myclients import MyCrazyflieClient
 from preflight import check_start
@@ -19,6 +22,11 @@ from ae483.mytools import sample_locations, optimal_path, naive_path, fly_path_m
 
 ###################################
 # PARAMETERS
+
+ap = argparse.ArgumentParser(description='Task 5 path flight (other settings are below, edit them here)')
+ap.add_argument('--seed', type=int, default=None,
+                help='target seed: repeat a flight\'s targets (printed before takeoff, saved in the log); default new targets')
+args = ap.parse_args()
 
 # -- PROBABLY THE SAME FOR EVERY FLIGHT --
 
@@ -54,9 +62,9 @@ configuration = 'empty'
 # These gains need the reflashed firmware (corrected k_F and velocity
 # feed-forward) - the script checks for it before flying. See README.md.
 gains_files = {
-    'empty': 'gains_box_empty.json',
-    'partial': 'gains_box_partial.json',
-    'full': 'gains_box_full.json',
+    'empty': 'gains_box_empty_gus.json',
+    'partial': 'gains_box_partial_gus.json',
+    'full': 'gains_box_full_gus.json',
 }
 
 # Run number for this configuration, or None for the next unused one. The
@@ -70,13 +78,21 @@ t_hold = 15.0
 # Delivery path: same target generation as flight_milestone2.py.
 # order: 'optimal' (Held-Karp path optimization) or 'naive' (greedy nearest-neighbor)
 order = 'optimal'
-n_targets, seed = 5, 11
-x_range = (-1.0, 1.0)
-y_range = (-1.0, 1.0)
+# New random targets every flight unless --seed is given. The seed is printed before takeoff
+# and saved in the log: --seed N flies that flight's targets again (11 is the course flown through Dec 4).
+n_targets = 5
+seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(1_000_000))
+x_range = (-0.8, 0.8)
+y_range = (-0.8, 0.8)
 min_distance = 0.2
 start_location = [0., 0.]
-t_hover = 1.5
+t_hover = 1.0      # s above each target before descending (was 1.5; the drone is still
+                   # settling then, but the error that counts is the one at delivery height)
 t_dropoff = 2.0
+# Move speeds (m/s). Run 1 flew 0.3 / 0.1 (92 s, every target within 4 cm): vertical
+# moves took 39 s of that, with height error under 2.5 cm, so they have the most room.
+v_lateral = 0.4
+v_vertical = 0.2
 z_safe = 0.5       # must match fly_path_milestone1
 
 if run is None:
@@ -144,7 +160,8 @@ else:
     raise ValueError(f"order must be 'optimal' or 'naive', not {order!r}")
 
 print(f'Task 5 path: {configuration} box, run {run}, hold {t_hold:.0f} s at {z_safe} m, then {order} path')
-print(f'Path: {path.round(3).tolist()}')
+print(f'Seed {seed}, path: {path.round(3).tolist()}')
+print(f'Speeds: {v_lateral} m/s between targets, {v_vertical} m/s up and down, hover {t_hover} s')
 
 
 ###################################
@@ -218,7 +235,8 @@ try:
     check_start(drone_client, mocap_client.data[marker_deck_name])
 
     # Take off, hold above the start, fly the path, land
-    fly_path_milestone1(drone_client, path, t_hover=t_hover, t_dropoff=t_dropoff, t_hold_start=t_hold)
+    fly_path_milestone1(drone_client, path, t_hover=t_hover, t_dropoff=t_dropoff, t_hold_start=t_hold,
+                        v_lateral=v_lateral, v_vertical=v_vertical)
 
     # Pause after landing
     drone_client.stop(3.0)
@@ -272,6 +290,8 @@ finally:
         'path': path.tolist(),
         't_hover': t_hover,
         't_dropoff': t_dropoff,
+        'v_lateral': v_lateral,
+        'v_vertical': v_vertical,
     }
     data['battery'] = {'vbat_before_takeoff': vbat_takeoff, 'vbat_end': vbat_end}
     data['drone'] = drone_client.data

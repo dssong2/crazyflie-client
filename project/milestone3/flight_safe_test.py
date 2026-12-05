@@ -37,7 +37,7 @@ args = ap.parse_args()
 uri = 'radio://0/15/2M/E7E7E7E7E7'
 marker_deck_name = f'marker_deck_{args.deck}'
 marker_deck_ids = [args.deck + k for k in range(1, 5)]
-gains_filename = 'gains_box_empty.json'
+gains_filename = 'gains_box_empty_gus.json'
 MIN_VBAT = 4.0
 
 # Flight profile

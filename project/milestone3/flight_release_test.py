@@ -40,9 +40,9 @@ use_observer = True
 configuration = 'full'
 
 gains_files = {
-    'empty': 'gains_box_empty.json',
-    'partial': 'gains_box_partial.json',
-    'full': 'gains_box_full.json',
+    'empty': 'gains_box_empty_gus.json',
+    'partial': 'gains_box_partial_gus.json',
+    'full': 'gains_box_full_gus.json',
 }
 
 # Run number, or None for the next unused one (never overwrites a flight)
