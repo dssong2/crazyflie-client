@@ -135,7 +135,11 @@ def target_errors(F):
         if at.size == 0:
             rows.append(None)
             continue
-        e = F['p'][at[-1]] - tgt
+        # End of the first stretch at the drop-off point (the hold). A later
+        # pass through the same point (the climb after a _nikita touchdown)
+        # must not count; for the other flights this is the same sample.
+        brk = np.flatnonzero(np.diff(at) > 1)
+        e = F['p'][at[brk[0]] if brk.size else at[-1]] - tgt
         rows.append((np.linalg.norm(e), np.linalg.norm(e[:2]), e[2]))
     return rows
 
@@ -187,7 +191,9 @@ def maneuver_report(F):
     if edges.size == 0:
         print('  no maneuver ran (rel_phase never left 0)')
         return
-    print(f'  maneuver  peak {"roll" if axis == 0 else "pitch"} (target {target:+.0f})  drift  z dip  back <5 cm')
+    windup = float(rel.get('windup_angle', 0.0))   # _nikita maneuver: leans back first
+    wcol = f'  wind-up (target {-np.sign(target) * windup:+.0f})' if windup > 0 else ''
+    print(f'  maneuver  peak {"roll" if axis == 0 else "pitch"} (target {target:+.0f})  drift  z dip  back <5 cm{wcol}')
     for k, (a, b) in enumerate(zip(edges[::2], edges[1::2])):
         w = (t >= t[a]) & (t <= t[b - 1] + 3.0)
         sgn = np.sign(target) if np.isfinite(target) and target != 0 else 1.
@@ -197,8 +203,34 @@ def maneuver_report(F):
         after = np.flatnonzero(w & (t > t[np.nanargmax(np.where(w, e_xy, -1))]) & (e_xy < 0.05))
         back = f'{t[after[0]] - t[a]:.1f} s' if after.size else 'never'
         kill = '  KILLED' if np.nanmax(killed[w]) > 0 else ''
+        wval = f'  {ang[w][np.argmin(sgn * ang[w])]:+21.1f} deg' if windup > 0 else ''
         print(f'  {k + 1:>8}  {peak:+18.1f} deg  {100 * np.nanmax(e_xy[w]):4.0f} cm  '
-              f'{100 * np.nanmin(dz):+4.0f} cm  {back:>9}{kill}')
+              f'{100 * np.nanmin(dz):+4.0f} cm  {back:>9}{wval}{kill}')
+
+
+def yaw_report(F):
+    """_nikita yaw shake: one line per shake (firmware yaw_phase > 0): heading
+    range and peak yaw rate (drone log), horizontal drift and height dip
+    (mocap), and how long until heading was back within 5 deg."""
+    d, t = F['d'], F['t']
+    ph = np.asarray(d.get('ae483log.yaw_phase', np.zeros(len(t))), float)
+    psi = np.degrees(np.asarray(d['ae483log.psi'], float))
+    wz = np.degrees(np.asarray(d.get('ae483log.w_z', np.full(len(t), np.nan)), float))
+    amp = float((F['meta'].get('yaw') or {}).get('amp', np.nan))
+    edges = np.flatnonzero(np.diff(np.r_[0, (ph > 0).astype(int), 0]))
+    if edges.size == 0:
+        print('  no yaw shake ran (yaw_phase never left 0)')
+        return
+    print(f'  shake  heading min..max (target +/-{amp:.0f})  peak rate  drift  z dip  heading back <5 deg')
+    e_xy = np.linalg.norm(F['p'][:, :2] - F['p_des'][:, :2], axis=1)
+    for k, (a, b) in enumerate(zip(edges[::2], edges[1::2])):
+        w = (t >= t[a]) & (t <= t[b - 1] + 3.0)
+        dz = F['p'][w, 2] - F['p_des'][w, 2]
+        after = np.flatnonzero((t > t[b - 1]) & (np.abs(psi) < 5.0))
+        back = f'{t[after[0]] - t[a]:.1f} s' if after.size else 'never'
+        print(f'  {k + 1:>5}  {np.nanmin(psi[w]):+6.1f} .. {np.nanmax(psi[w]):+5.1f} deg {"":13s}'
+              f'{np.nanmax(np.abs(wz[w])):5.0f} deg/s  {100 * np.nanmax(e_xy[w]):3.0f} cm  '
+              f'{100 * np.nanmin(dz):+4.0f} cm  {back:>9}')
 
 
 def check(fn):
@@ -206,7 +238,7 @@ def check(fn):
     meta, t = F['meta'], F['t']
     task = task_meta(meta)
     is_path = 'path' in meta
-    is_maneuver = bool(meta.get('releases'))
+    is_maneuver = bool(meta.get('releases')) or bool(meta.get('shakes'))   # shakes: _nikita yaw test
     err = np.linalg.norm(F['p'] - F['p_des'], axis=1)
     h = hold_mask(F)
     best_e, best_t = best_window(F, h, err)
@@ -242,7 +274,13 @@ def check(fn):
             mocap_only_hover(meta, task, t_hold)
     else:
         warn.append('no hold found in the setpoint - did the flight end early?')
-    if is_maneuver:
+    if meta.get('touchdowns'):
+        td = meta['touchdowns']
+        print(f'  touchdowns: {len(td)} (' + ', '.join(f"target {x['target']} heading {x['psi_before_restart']:+.1f} deg"
+                                                      for x in td) + ')')
+    if meta.get('shakes'):
+        yaw_report(F)
+    elif is_maneuver:
         maneuver_report(F)
     if task.get('abort_reason'):
         warn.append(f'script aborted: {task["abort_reason"]}')
