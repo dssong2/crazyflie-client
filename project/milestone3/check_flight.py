@@ -276,8 +276,16 @@ def check(fn):
         warn.append('no hold found in the setpoint - did the flight end early?')
     if meta.get('touchdowns'):
         td = meta['touchdowns']
-        print(f'  touchdowns: {len(td)} (' + ', '.join(f"target {x['target']} heading {x['psi_before_restart']:+.1f} deg"
-                                                      for x in td) + ')')
+        def td_desc(x):
+            d = f"target {x['target']}"
+            if 'psi_before_restart' in x:
+                d += f" heading {x['psi_before_restart']:+.1f} deg"
+            if x.get('lift_tilt_max') is not None:
+                d += f" tilt {x['lift_tilt_max']:.0f} deg"
+            if x.get('tilt_recovered'):
+                d += ' (cut+reset)'
+            return d
+        print(f'  drops: {len(td)} (' + ', '.join(td_desc(x) for x in td) + ')')
     if meta.get('shakes'):
         yaw_report(F)
     elif is_maneuver:
