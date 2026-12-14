@@ -1,0 +1,246 @@
+"""Milestone 3, Nikita's yaw shake test: hover at 50 cm, then swing the heading
+clockwise to -amp and counterclockwise to +amp (--swings of them), to roll the
+BBs out of the box. See yaw_settings_nikita.py for how it works and what to
+expect. Needs the _nikita firmware (ae483yaw group).
+
+    uv run python flight_yaw_test_nikita.py [empty|partial|full] [--shakes 1] [--amp 30] [--swings 2] [--frac 1.0] [--drop 0] [--stop-gain 1.0] [--min-vbat 3.8] [--force]
+
+Same checks as flight_tilt_test_nikita.py (run find_my_deck.py separately to
+confirm the QTM body):
+  - before takeoff: mocap must be steady and the drone's estimate at the origin
+  - before each shake: motor headroom and battery under load
+  - in flight, 10x a second: motors cut if mocap stops/freezes, the drone is
+    more than 1 m above the start, or more than 50 cm from the setpoint
+The firmware itself steers back to heading 0 if the heading passes 70 deg.
+"""
+
+import argparse
+import json
+import os
+import re
+import time
+
+import numpy as np
+
+from ae483.clients import QualisysClient
+from ae483.myclients import MyCrazyflieClient
+from preflight import check_start
+from yaw_settings_nikita import fire, upload, yaw_settings
+
+ap = argparse.ArgumentParser()
+ap.add_argument('configuration', nargs='?', default='empty', choices=['empty', 'partial', 'full'])
+ap.add_argument('--shakes', type=int, default=1, help='number of yaw shakes in this flight')
+ap.add_argument('--amp', type=float, default=30.0, help='swing to +/- this heading in deg (5-45)')
+ap.add_argument('--swings', type=int, default=2, help='swings per shake: 1 = clockwise only, 2 = clockwise then counterclockwise, ...')
+ap.add_argument('--frac', type=float, default=1.0, help='fraction of the free motor room used for yaw (0.2-1.0)')
+ap.add_argument('--drop', type=float, default=0.0,
+                help='thrust traded for extra yaw torque during swings, fraction (0-0.3); the drone sinks a little')
+ap.add_argument('--stop-gain', type=float, default=1.0,
+                help='scales the predicted stop: < 1 swings further, > 1 stops sooner (0.5-1.5)')
+ap.add_argument('--deck', type=int, default=10)
+ap.add_argument('--min-vbat', type=float, default=3.8,
+                help='least battery voltage at rest to take off (V, default 3.8; the original scripts use 4.0)')
+ap.add_argument('--force', action='store_true', help='fly even with a low battery')
+args = ap.parse_args()
+
+uri = 'radio://0/15/2M/E7E7E7E7E7'
+marker_deck_name = f'marker_deck_{args.deck}'
+marker_deck_ids = [args.deck + k for k in range(1, 5)]
+gains_filename = f'gains_box_{args.configuration}_gus.json'
+MIN_VBAT = args.min_vbat   # 4.0 in the original scripts; a flight here drains ~0.12 V
+
+z_tilt = 0.5        # m, hover height for the shakes
+v_z = 0.2           # m/s takeoff
+t_settle = 4.0      # s hold before the first shake
+t_between = 5.0     # s hold after each shake (a shake takes about 2 s)
+z_land_slow, z_land_end, v_land = 0.10, 0.03, 0.05
+
+yaw = yaw_settings(args.amp, args.swings, args.frac, args.drop, args.stop_gain)   # yaw_settings_nikita.py
+
+# Abort limits (checked by this script)
+Z_CEILING = 1.0       # m above start
+MAX_POS_ERR = 0.5     # m from the setpoint
+MAX_PSI = 90.0        # deg of heading (the firmware already steers back past 70)
+MOCAP_STALE = 0.3     # s with no tracked (non-NaN) frame
+MOCAP_FROZEN = 1.0    # s with mocap z changing < 0.3 mm while flying
+
+# Headroom needed before each tilt (last 0.5 s of hover). Run 3: after tilt 1
+# the payload shifted, motor 1 sat at 65535 78% of the time, and tilt 2 failed.
+# Uses the most loaded motor's MEAN: hover jitter crosses 63000 often even with
+# headroom (runs 4 and 6 were skipped by a time-above-63000 rule). Replayed:
+# run 3 tilt 1 57.3k go, tilt 2 65.1k skip; runs 4/6 57.2k/53.0k go.
+MOTOR_MEAN_MAX = 60000
+MIN_VBAT_HOVER = 3.40     # V under load
+
+existing = [int(m.group(1)) for f in os.listdir('.') if (m := re.fullmatch(r'yaw_test_nikita_run(\d+)\.json', f))]
+run = max(existing, default=0) + 1
+data_filename = f'yaw_test_nikita_run{run}.json'
+
+variables = [
+    'ae483log.p_x', 'ae483log.p_y', 'ae483log.p_z',
+    'ae483log.psi', 'ae483log.theta', 'ae483log.phi',
+    'ae483log.p_x_des', 'ae483log.p_y_des', 'ae483log.p_z_des',
+    'ae483log.f_z', 'ae483log.e_z', 'pm.vbat',
+    'ae483log.m_1', 'ae483log.m_2', 'ae483log.m_3', 'ae483log.m_4',
+    'ae483log.mocap_age', 'ae483log.p_x_mocap', 'ae483log.p_y_mocap', 'ae483log.p_z_mocap',
+    'ae483log.yaw_phase', 'ae483log.yaw_trim', 'ae483log.w_z', 'ae483log.tau_z',
+    'ae483log.v_x', 'ae483log.v_y',
+]
+
+
+def last(key):
+    v = drone_client.data.get(key, {}).get('data', [])
+    return v[-1] if v else np.nan
+
+
+def fly_to(p_from, p_to, v, hold=0.0):
+    """Move at speed v (0 = jump) then hold, sending setpoints at 10 Hz and
+    checking the abort limits. Returns an abort reason or None."""
+    p_from, p_to = np.array(p_from, float), np.array(p_to, float)
+    d = np.linalg.norm(p_to - p_from)
+    T = d / v if v > 0 and d > 0 else 0.0
+    vel = (p_to - p_from) / T if T > 0 else np.zeros(3)
+    t0 = time.time()
+    while True:
+        t = time.time() - t0
+        if t > T + hold:
+            return None
+        s = min(t / T, 1.0) if T > 0 else 1.0
+        drone_client._send_setpoint((1 - s) * p_from + s * p_to, vel if s < 1 else np.zeros(3), 0.)
+        reason = check(z_des=((1 - s) * p_from + s * p_to)[2])
+        if reason:
+            return reason
+        time.sleep(0.1)
+
+
+def headroom_problem():
+    """Reason not to start a shake now, or None: a motor near max or the battery
+    sagging over the last 0.5 s of hover."""
+    M = np.array([drone_client.data[f'ae483log.m_{i}']['data'][-50:] for i in range(1, 5)], float)
+    means = M.mean(axis=1)
+    if means.max() > MOTOR_MEAN_MAX:
+        return (f'motor {int(np.argmax(means)) + 1} averaging {means.max():.0f} of 65535 over the last 0.5 s '
+                '(payload shifted or battery low)')
+    vb = drone_client.battery_voltage()
+    if vb is not None and vb < MIN_VBAT_HOVER:
+        return f'battery {vb:.2f} V under load (< {MIN_VBAT_HOVER} V)'
+    return None
+
+
+def check(z_des):
+    global n_prev, t_frame
+    now = time.time()
+    # Only a tracked (non-NaN) frame counts as fresh: short dropouts (tens of
+    # ms) are normal and the drone rides them out; tilt run 2 was cut on one.
+    if len(md['z']) != n_prev and np.isfinite(md['z'][-1]):
+        n_prev, t_frame = len(md['z']), now
+    zs = np.array(md['z'][-50:], float)
+    zs = zs[np.isfinite(zs)]
+    z_m = (zs[-1] if len(zs) else np.nan) - z_start
+    recent = np.array(md['z'][-100:], float)
+    recent = recent[np.isfinite(recent)]
+    p_err = max(abs(last(f'ae483log.p_{c}') - last(f'ae483log.p_{c}_des')) for c in 'xyz')
+    if now - t_frame > MOCAP_STALE:
+        return f'mocap lost the drone for over {MOCAP_STALE} s'
+    if z_m > Z_CEILING:
+        return f'{z_m:.2f} m above start (ceiling {Z_CEILING} m)'
+    if z_des > 0.1 and len(recent) > 50 and np.ptp(recent) < 3e-4:
+        return 'mocap frozen while flying'
+    psi_now = np.degrees(last('ae483log.psi'))
+    if np.isfinite(psi_now) and abs(psi_now) > MAX_PSI:
+        return f'heading {psi_now:+.0f} deg (limit {MAX_PSI:.0f}): position control is unreliable that far round'
+    if np.isfinite(p_err) and p_err > MAX_POS_ERR:
+        return f'{100 * p_err:.0f} cm from the setpoint'
+    return None
+
+
+
+with open(gains_filename) as f:
+    gains_file = json.load(f)
+print(f"Gains {gains_filename}, written {gains_file['created']}, eq_f_z = {gains_file['gains']['eq_f_z']:.4f} N")
+
+drone_client = MyCrazyflieClient(uri, use_controller=True, use_observer=True,
+                                 marker_deck_ids=marker_deck_ids, variables=variables)
+mocap_client = None
+took_off = False
+abort_reason = None
+shakes = []
+vbat = None
+
+try:
+    drone_client.wait_until_ready()
+    vbat = drone_client.battery_voltage()
+    print(f'Battery {vbat:.2f} V')
+    if vbat is not None and vbat < MIN_VBAT and not args.force:
+        raise SystemExit(f'Battery below {MIN_VBAT} V - charge it (or --force)')
+    drone_client.velocity_feedforward = True
+    drone_client.set_gains(gains_file['gains'])
+
+    trigger = upload(drone_client, yaw)
+
+    mocap_client = QualisysClient([{'name': marker_deck_name, 'callback': drone_client.send_pose}])
+    md = mocap_client.data[marker_deck_name]
+    took_off = True
+    drone_client.stop(2.0)
+
+    check_start(drone_client, md)
+    z_start = np.nanmedian(md['z'][-50:])
+    n_prev, t_frame = len(md['z']), time.time()
+
+    top = [0., 0., z_tilt]
+    abort_reason = fly_to([0., 0., 0.], top, v_z, hold=t_settle)
+    for k in range(args.shakes):
+        if abort_reason:
+            break
+        skip = headroom_problem()
+        if skip:
+            print(f'Skipping shake {k + 1} and the rest: {skip}. Landing.')
+            shakes.append({'time': time.time(), 'skipped': skip})
+            break
+        trigger = fire(drone_client, trigger)
+        shakes.append({'time': time.time(), 'trigger': trigger})
+        print(f'Shake {k + 1} triggered')
+        abort_reason = fly_to(top, top, 0., hold=t_between)
+    if not abort_reason:
+        abort_reason = (fly_to(top, [0., 0., z_land_slow], v_z)
+                        or fly_to([0., 0., z_land_slow], [0., 0., z_land_end], v_land))
+    if abort_reason:
+        print(f'\n*** ABORT: {abort_reason} - cutting motors ***')
+        drone_client.emergency_stop()
+    else:
+        drone_client.stop(2.0)
+        print('Yaw shake test completed.')
+
+except KeyboardInterrupt:
+    abort_reason = 'Ctrl-C'
+    print('\nCtrl-C - cutting motors.')
+    try:
+        drone_client.emergency_stop()
+    except Exception:
+        pass
+
+finally:
+    vbat_end = drone_client.battery_voltage()
+    try:
+        drone_client.close()
+    except Exception as e:
+        print(f'Error closing drone: {e}')
+    if mocap_client is not None:
+        mocap_client.close()
+    if took_off:
+        data = {
+            'gains': drone_client.gains, 'gains_created': gains_file['created'],
+            'gains_filename': gains_filename, 'use_controller': True, 'use_observer': True,
+            'task': {'configuration': args.configuration, 'run': run, 'flight': 'yaw_test_nikita',
+                     'z_hover': z_tilt, 'hold_point': [0., 0., z_tilt], 't_settle': t_settle,
+                     't_between': t_between, 'n_shakes': args.shakes, 'abort_reason': abort_reason},
+            'yaw': yaw, 'shakes': shakes,
+            'battery': {'vbat_before_takeoff': vbat, 'vbat_end': vbat_end},
+            'drone': drone_client.data,
+            'mocap': mocap_client.data.get(marker_deck_name, {}) if mocap_client else {},
+            'bodies': mocap_client.data if mocap_client else {},
+        }
+        with open(data_filename + '.partial', 'w') as f:
+            json.dump(data, f)
+        os.replace(data_filename + '.partial', data_filename)
+        print(f'Wrote {data_filename}')
